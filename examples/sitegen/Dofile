@@ -1,0 +1,23 @@
+NAME sitegen
+VERSION 1.0.0
+DESCRIPTION "Static site generator — builds the site during install"
+
+ADD tools/ tools/
+ADD templates/ templates/
+
+TARGET "Install directory" ${HOME}/sitegen
+ASK SITE_NAME "Site title"
+ASK PORT "Port the preview server should use" 8080
+
+# Everything between STAGE and ENDSTAGE happens in a temporary directory
+# that is deleted afterwards. Only what SAVE copies out survives.
+STAGE build
+  COPY tools/ tools/
+  TEMPLATE templates/index.html.tpl index.html.tpl
+  RUN@linux sh tools/render.sh index.html.tpl out/index.html
+  RUN@darwin sh tools/render.sh index.html.tpl out/index.html
+  SAVE out/ www/
+ENDSTAGE
+
+TEMPLATE templates/site.conf.tpl site.conf
+MESSAGE "Site built into ${TARGET}/www — serve it on port ${PORT}"

@@ -1,0 +1,4 @@
+# Files never packed into the image (gitignore-style subset).
+*.log
+*.tmp
+notes/

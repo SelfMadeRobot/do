@@ -1,0 +1,16 @@
+#!/bin/sh
+# reportgen — stand-in deliverable for the do example image.
+conf=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config) conf="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "reportgen 1.0.0"
+if [ -n "$conf" ] && [ -f "$conf" ]; then
+  echo "using config: $conf"
+  cat "$conf"
+else
+  echo "no config found; pass --config <file>"
+fi

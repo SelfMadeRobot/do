@@ -1,0 +1,18 @@
+NAME reportgen
+VERSION 1.0.0
+DESCRIPTION "Monthly report generator for ACME"
+
+ADD bin/ bin/
+ADD config/app.conf.tpl config/
+ADD docs/ docs/
+
+TARGET "Install directory" ${HOME}/reportgen
+ASK CLIENT_NAME "Company name as it should appear on reports"
+ASK PORT "Local port for the web UI" 8080
+
+MKDIR output
+COPY bin/ bin/
+COPY docs/ docs/
+TEMPLATE config/app.conf.tpl config/app.conf
+RUN@linux chmod +x bin/reportgen
+MESSAGE "Installed. Start it with: ${TARGET}/bin/reportgen --config config/app.conf"
