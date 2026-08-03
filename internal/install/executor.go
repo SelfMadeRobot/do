@@ -13,6 +13,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/SelfMadeRobot/dothing/internal/cond"
 	"github.com/SelfMadeRobot/dothing/internal/image"
 )
 
@@ -53,7 +54,10 @@ func Run(img *image.Image, opts Options, out io.Writer) error {
 		return fmt.Errorf("this image declares no TARGET variable; it was built with an incompatible dothing version")
 	}
 
-	steps := selectSteps(m)
+	steps, err := selectSteps(m, vars)
+	if err != nil {
+		return err
+	}
 	printPlan(out, steps, vars, target)
 
 	if opts.DryRun {
@@ -135,15 +139,53 @@ func printPlan(out io.Writer, steps []resolvedStep, vars map[string]string, targ
 	}
 }
 
-// selectSteps drops steps that target another platform and records how deeply
-// each remaining step is nested in STAGE blocks.
-func selectSteps(m *image.Manifest) []resolvedStep {
+// selectSteps produces the steps that will actually run: those meant for
+// another platform are dropped, IF blocks whose condition is false are dropped
+// whole, and the IF/ENDIF markers themselves are removed. Conditions can be
+// settled here because every variable is resolved before the first step runs.
+// Each surviving step records how deeply it nests in STAGE blocks, for
+// indentation.
+func selectSteps(m *image.Manifest, vars map[string]string) ([]resolvedStep, error) {
 	var steps []resolvedStep
 	depth := 0
+	ifDepth := 0
+	skipFrom := 0 // innermost IF depth whose body is being skipped, 0 = running
+
 	for _, s := range m.Steps {
+		switch s.Type {
+		case stepIf:
+			ifDepth++
+			if skipFrom == 0 {
+				args := make([]string, len(s.Args))
+				for i, a := range s.Args {
+					args[i] = Substitute(a, vars)
+				}
+				ok, err := cond.Eval(args)
+				if err != nil {
+					return nil, fmt.Errorf("IF %s: %v", strings.Join(s.Args, " "), err)
+				}
+				if !ok {
+					skipFrom = ifDepth
+				}
+			}
+			continue
+		case stepEndIf:
+			if skipFrom == ifDepth {
+				skipFrom = 0
+			}
+			if ifDepth > 0 {
+				ifDepth--
+			}
+			continue
+		}
+
+		if skipFrom != 0 {
+			continue
+		}
 		if s.Platform != "" && s.Platform != runtime.GOOS {
 			continue
 		}
+
 		switch s.Type {
 		case stepEndStage:
 			if depth > 0 {
@@ -157,7 +199,7 @@ func selectSteps(m *image.Manifest) []resolvedStep {
 			steps = append(steps, resolvedStep{Step: s, depth: depth})
 		}
 	}
-	return steps
+	return steps, nil
 }
 
 func indent(depth int) string {
@@ -185,6 +227,8 @@ const (
 	stepStage    = "stage"
 	stepEndStage = "endstage"
 	stepSave     = "save"
+	stepIf       = "if"
+	stepEndIf    = "endif"
 )
 
 // runner executes install steps, tracking the open STAGE block (if any).

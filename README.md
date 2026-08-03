@@ -57,6 +57,7 @@ matches directories only, and `*` / `?` / `**` globs are supported.
 |---|---|
 | `ASK VARNAME "Question" [default]` | Prompt the client; the answer becomes `${VARNAME}`. |
 | `ASK VARNAME "Question" CHOICE a\|b\|c` | Constrained choice (shown as a select list; the first choice is the default). |
+| `ASK VARNAME "Question" CONFIRM [yes\|no]` | Yes/no question, shown as a confirmation prompt. The answer is stored as `yes` or `no`, ready for `IF`. The default is `yes` unless you write `CONFIRM no`. |
 | `TARGET "Question" [default]` | Declares the special `TARGET` variable: the install root. Every relative install path resolves under it. If omitted, the client is still asked, with `${HOME}/<name>` as the default. |
 
 Variables are referenced in install-phase arguments as `${VARNAME}`. Built-ins
@@ -75,6 +76,86 @@ Referencing a variable that is neither built-in nor declared is a
 | `MKDIR <path>` | Create a directory (and parents). |
 | `TEMPLATE <image-src> <dst>` | Like `COPY` for a single file, but substitutes `${VAR}` placeholders in its text content with install-time values. |
 | `MESSAGE "text"` | Print a message to the client (variables substituted). |
+
+### Install phase — optional steps
+
+Wrap anything in an `IF` block to make it depend on an answer. A false block is
+skipped whole — it never appears in the plan the client confirms, and never
+runs.
+
+| Directive | Meaning |
+|---|---|
+| `IF <condition>` | Run the steps up to the matching `ENDIF` only when the condition holds. |
+| `ENDIF` | Close the block. |
+
+Conditions, evaluated after every question has been answered:
+
+| Form | True when |
+|---|---|
+| `IF ${VAR}` | `VAR` is not empty and not one of `0`, `n`, `no`, `false`, `off` (case-insensitive). |
+| `IF NOT ${VAR}` | The opposite. |
+| `IF ${VAR} == value` | The two sides match, ignoring case and surrounding spaces. |
+| `IF ${VAR} != value` | They differ. Either side may be a variable, a literal, or a mix. |
+
+`IF` blocks nest, and they compose with `STAGE` blocks in either order: put an
+`IF` inside a stage to make one step optional, or a whole stage inside an `IF`
+to make the entire build optional. Blocks must be properly nested — crossing
+them (`STAGE` … `ENDIF` … `ENDSTAGE`) is a line-numbered build error, as is an
+unclosed block or a malformed condition. There is no `ELSE`; use a second block
+with the opposite condition.
+
+```dockerfile
+ASK GEN_CERTS "Générer les certificats ?" CONFIRM yes
+ASK MODE "Environment" CHOICE dev|prod
+
+IF ${GEN_CERTS}
+  STAGE cert_gen
+    TEMPLATE templates/certscript.ps1.tpl certscript.ps1
+    RUN@windows powershell -ExecutionPolicy Bypass -File certscript.ps1
+    SAVE certs/ certs/
+  ENDSTAGE
+ENDIF
+
+STAGE deploy
+  COPY scripts/ scripts/
+  IF ${MODE} == prod
+    RUN@windows powershell -File scripts\harden.ps1
+  ENDIF
+ENDSTAGE
+```
+
+Because conditions are settled before anything is touched, `${STAGE}` cannot
+appear in one (no stage directory exists yet) — that is rejected at build time.
+
+#### Optional questions
+
+An `ASK` inside an `IF` block is only *asked* when the block applies, so the
+client is not made to answer questions about something they just declined:
+
+```dockerfile
+ASK GEN_CERT "Générer les certificats ?" CONFIRM yes
+
+IF ${GEN_CERT}
+  ASK CERT_PASS "Mot de passe du certificat"
+  ASK YEARS "Durée de validité (en années)" CHOICE 1|2|4
+
+  STAGE cert_gen
+    TEMPLATE templates/certscript.ps1.tpl certscript.ps1
+    RUN@windows powershell -ExecutionPolicy Bypass -File certscript.ps1
+    SAVE certs/ certs/
+  ENDSTAGE
+ENDIF
+```
+
+Answer *no* and `CERT_PASS`/`YEARS` are never asked — including under `--yes`,
+where a question with no default would otherwise abort the install. A skipped
+question falls back to its default (or empty), and `--set` for one is accepted
+and ignored rather than reported as unknown.
+
+Questions are answered in file order, so a condition may only use answers
+collected above it; referring to a question asked later is a build error.
+`TARGET` cannot be placed inside an `IF` block, since the install directory is
+always needed.
 
 ### Install phase — temporary stages
 
@@ -119,8 +200,10 @@ install directory — only `www/` survives. A full working version is in
 If a step inside a block fails, the stage directory is **kept** and its path
 printed, so you can inspect what the generator actually produced.
 
-Images that use stages are stamped with manifest format `2`; images that do not
-stay at format `1` and remain installable by older `dothing` binaries.
+Images are stamped with the lowest manifest format they need — `1` normally,
+`2` for stages, `3` for conditions or `CONFIRM` questions, `4` for questions
+declared inside an `IF` block — so a simple image stays installable by older
+`dothing` binaries.
 
 ### Example
 
@@ -193,8 +276,9 @@ and file list. `version` prints the binary version and platform.
 
 A plain tar (optionally gzipped — detected by content, not extension) containing:
 
-- `manifest.json` — format version (`1`, or `2` when the image uses stages),
-  name, version, description,
+- `manifest.json` — format version (`1`; `2` when the image uses stages, `3`
+  for conditions or CONFIRM questions, `4` for questions declared inside an IF
+  block), name, version, description,
   build timestamp, declared variables (prompt/default/choices), the ordered install
   steps as structured data, and per-file `path`/`mode`/`size`/`sha256`.
 - `files/...` — the packed tree from `ADD`, always with `/`-separated paths
@@ -240,8 +324,9 @@ $ make test    # go test ./...
 Layout: [cmd/](cmd/) (CLI wiring), [internal/dofile/](internal/dofile/) (parser +
 validation), [internal/image/](internal/image/) (manifest, pack, unpack),
 [internal/install/](internal/install/) (variable resolution, prompting, executor),
+[internal/cond/](internal/cond/) (IF conditions),
 [examples/reportgen/](examples/reportgen/) and [examples/sitegen/](examples/sitegen/)
-(working examples — the second one uses a `STAGE` block),
+(working examples — the second uses `STAGE` blocks and optional steps),
 [e2e_test.go](e2e_test.go) (build → inspect → install end-to-end test).
 
 ## Design notes (choices where the spec was open)

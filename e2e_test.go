@@ -121,10 +121,11 @@ func TestEndToEndStage(t *testing.T) {
 
 	mustRunCLI(t, "build", "-o", tarPath, example)
 
-	// Stage steps require manifest format 2.
+	// Stages need format 2 and IF blocks 3; the question declared inside an
+	// IF block in this example pushes it to 4.
 	inspect := mustRunCLI(t, "inspect", tarPath)
-	if !strings.Contains(inspect, "Format:      2") {
-		t.Errorf("expected format 2 for an image using stages:\n%s", inspect)
+	if !strings.Contains(inspect, "Format:      4") {
+		t.Errorf("expected format 4 for an image with a conditional question:\n%s", inspect)
 	}
 	for _, want := range []string{"STAGE build", "SAVE out/ www/", "ENDSTAGE"} {
 		if !strings.Contains(inspect, want) {
@@ -168,6 +169,98 @@ func TestEndToEndStage(t *testing.T) {
 	if len(leftovers) > 0 {
 		t.Errorf("stage directories left behind: %v", leftovers)
 	}
+}
+
+// The sitegen example has an optional RUN (MINIFY, default yes) inside a stage
+// and an optional whole STAGE (WITH_SAMPLES, default no).
+func TestEndToEndConditionalSteps(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the sitegen example renders with a shell script")
+	}
+	tarPath := filepath.Join(t.TempDir(), "sitegen.tar")
+	mustRunCLI(t, "build", "-o", tarPath, filepath.Join("examples", "sitegen"))
+
+	install := func(t *testing.T, extra ...string) (string, string) {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), "site")
+		args := append([]string{"install", "--target", target, "--set", "SITE_NAME=Docs", "--yes"}, extra...)
+		out := mustRunCLI(t, append(args, tarPath)...)
+		return target, out
+	}
+
+	t.Run("defaults minify and skip samples", func(t *testing.T) {
+		target, out := install(t)
+		if !strings.Contains(out, "minify.sh") {
+			t.Errorf("expected the optional minify step to run:\n%s", out)
+		}
+		if strings.Contains(out, "STAGE samples") {
+			t.Errorf("samples stage should have been skipped:\n%s", out)
+		}
+		page, err := os.ReadFile(filepath.Join(target, "www", "index.html"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(page), "\n  ") {
+			t.Errorf("page was not minified:\n%s", page)
+		}
+		if _, err := os.Stat(filepath.Join(target, "www", "samples")); !os.IsNotExist(err) {
+			t.Error("samples/ was installed even though WITH_SAMPLES defaults to no")
+		}
+	})
+
+	t.Run("answers flip both branches", func(t *testing.T) {
+		target, out := install(t, "--set", "MINIFY=no", "--set", "WITH_SAMPLES=yes",
+			"--set", "SAMPLE_TITLE=Guide")
+		if strings.Contains(out, "minify.sh") {
+			t.Errorf("minify step should have been skipped:\n%s", out)
+		}
+		if !strings.Contains(out, "STAGE samples") {
+			t.Errorf("expected the optional samples stage to run:\n%s", out)
+		}
+		page, err := os.ReadFile(filepath.Join(target, "www", "index.html"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(page), "\n  ") {
+			t.Errorf("page should not have been minified:\n%s", page)
+		}
+		if _, err := os.Stat(filepath.Join(target, "www", "samples", "hello.html")); err != nil {
+			t.Errorf("expected sample content: %v", err)
+		}
+	})
+
+	// SAMPLE_TITLE lives inside the WITH_SAMPLES block and has no default, so
+	// --yes would fail on it if the question were asked regardless.
+	t.Run("questions inside a false block are not asked", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "site")
+		out, err := runCLI(t, "install", "--target", target, "--set", "SITE_NAME=Docs",
+			"--set", "WITH_SAMPLES=no", "--yes", tarPath)
+		if err != nil {
+			t.Fatalf("a skipped question should not be required: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("questions inside a true block are asked", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "site")
+		_, err := runCLI(t, "install", "--target", target, "--set", "SITE_NAME=Docs",
+			"--set", "WITH_SAMPLES=yes", "--yes", tarPath)
+		if err == nil || !strings.Contains(err.Error(), "SAMPLE_TITLE") {
+			t.Fatalf("expected SAMPLE_TITLE to be required, got: %v", err)
+		}
+	})
+
+	// A skipped block must not be counted or listed in the plan.
+	t.Run("plan lists only live steps", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "site")
+		out := mustRunCLI(t, "install", "--target", target, "--set", "SITE_NAME=Docs",
+			"--set", "WITH_SAMPLES=no", "--yes", "--dry-run", tarPath)
+		if strings.Contains(out, "IF ") || strings.Contains(out, "ENDIF") {
+			t.Errorf("IF markers should not appear in the plan:\n%s", out)
+		}
+		if strings.Contains(out, "samples.sh") {
+			t.Errorf("skipped steps should not appear in the plan:\n%s", out)
+		}
+	})
 }
 
 func TestEndToEndFailures(t *testing.T) {

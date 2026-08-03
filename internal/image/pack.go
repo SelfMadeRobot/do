@@ -82,13 +82,30 @@ func Build(ctxDir string, df *dofile.Dofile, outPath string, gzipped bool) (*Bui
 // this Dofile, so images that use no newer feature stay readable by older
 // dothing binaries.
 func requiredFormatVersion(df *dofile.Dofile) int {
+	version := BaseFormatVersion
+	bump := func(v int) {
+		if v > version {
+			version = v
+		}
+	}
 	for _, s := range df.Steps {
 		switch s.Type {
 		case dofile.StepStage, dofile.StepEndStage, dofile.StepSave:
-			return 2
+			bump(2)
+		case dofile.StepIf, dofile.StepEndIf:
+			bump(3)
 		}
 	}
-	return BaseFormatVersion
+	for _, v := range df.Variables {
+		if v.IsConfirm {
+			bump(3)
+		}
+		// An older binary would ignore the conditions and ask anyway.
+		if len(v.Conditions) > 0 {
+			bump(4)
+		}
+	}
+	return version
 }
 
 func manifestVariables(df *dofile.Dofile) []Variable {
@@ -101,6 +118,8 @@ func manifestVariables(df *dofile.Dofile) []Variable {
 			HasDefault: v.HasDefault,
 			Choices:    v.Choices,
 			Target:     v.IsTarget,
+			Confirm:    v.IsConfirm,
+			Conditions: v.Conditions,
 		})
 	}
 	return vars

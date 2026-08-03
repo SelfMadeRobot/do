@@ -33,10 +33,16 @@ func newInspectCmd() *cobra.Command {
 			fmt.Fprintf(out, "\nVariables (%d):\n", len(m.Variables))
 			for _, v := range m.Variables {
 				line := fmt.Sprintf("  %-14s %s", v.Name, v.Prompt)
-				if len(v.Choices) > 0 {
+				switch {
+				case len(v.Choices) > 0:
 					line += fmt.Sprintf(" [choice: %s]", strings.Join(v.Choices, "|"))
-				} else if v.HasDefault {
+				case v.Confirm:
+					line += fmt.Sprintf(" [yes/no, default: %s]", v.Default)
+				case v.HasDefault:
 					line += fmt.Sprintf(" [default: %s]", v.Default)
+				}
+				for _, c := range v.Conditions {
+					line += fmt.Sprintf(" [asked only if %s]", strings.Join(c, " "))
 				}
 				fmt.Fprintln(out, line)
 			}
@@ -44,11 +50,11 @@ func newInspectCmd() *cobra.Command {
 			fmt.Fprintf(out, "\nInstall steps (%d):\n", len(m.Steps))
 			depth := 0
 			for i, s := range m.Steps {
-				if s.Type == "endstage" && depth > 0 {
+				if (s.Type == "endstage" || s.Type == "endif") && depth > 0 {
 					depth--
 				}
 				fmt.Fprintf(out, "  %2d. %s%s\n", i+1, strings.Repeat("  ", depth), s.Describe())
-				if s.Type == "stage" {
+				if s.Type == "stage" || s.Type == "if" {
 					depth++
 				}
 			}

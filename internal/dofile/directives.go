@@ -14,6 +14,8 @@ const (
 	StepStage    StepType = "stage"
 	StepEndStage StepType = "endstage"
 	StepSave     StepType = "save"
+	StepIf       StepType = "if"
+	StepEndIf    StepType = "endif"
 )
 
 // Builtin variables available in install-phase args without an ASK.
@@ -31,6 +33,10 @@ type Variable struct {
 	HasDefault bool
 	Choices    []string
 	IsTarget   bool
+	IsConfirm  bool // yes/no question, asked with a confirmation prompt
+	// Conditions are the enclosing IF conditions, outermost first. The
+	// question is only asked when all of them hold.
+	Conditions [][]string
 	Line       int
 }
 
@@ -53,6 +59,8 @@ type AddStep struct {
 //	stage:    optional name
 //	endstage: none
 //	save:     stage-src..., dst
+//	if:       condition tokens (see internal/cond)
+//	endif:    none
 type InstallStep struct {
 	Type     StepType
 	Platform string // "", "linux", "darwin" or "windows"

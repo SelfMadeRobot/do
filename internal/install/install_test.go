@@ -102,6 +102,79 @@ func TestResolveVarsErrors(t *testing.T) {
 	})
 }
 
+func TestResolveVarsSkipsInactiveQuestions(t *testing.T) {
+	guarded := func(name string, conds ...[]string) image.Variable {
+		return image.Variable{Name: name, Prompt: "?", Conditions: conds}
+	}
+	m := &image.Manifest{Variables: []image.Variable{
+		targetVar(),
+		{Name: "GEN", Prompt: "Generate?", Confirm: true, Default: "yes", HasDefault: true},
+		// No default: asking it under --yes would fail.
+		guarded("PASS", []string{"${GEN}"}),
+	}}
+
+	t.Run("condition false skips the question", func(t *testing.T) {
+		vars, err := resolveVars(m, Options{Yes: true, Sets: map[string]string{"GEN": "no"}})
+		if err != nil {
+			t.Fatalf("a skipped question should not be required: %v", err)
+		}
+		if vars["PASS"] != "" {
+			t.Errorf("PASS = %q, want empty", vars["PASS"])
+		}
+		if vars["GEN"] != "no" {
+			t.Errorf("GEN = %q", vars["GEN"])
+		}
+	})
+
+	t.Run("condition true requires the question", func(t *testing.T) {
+		_, err := resolveVars(m, Options{Yes: true, Sets: map[string]string{"GEN": "yes"}})
+		if err == nil || !strings.Contains(err.Error(), "PASS") {
+			t.Fatalf("expected PASS to be required, got: %v", err)
+		}
+	})
+
+	t.Run("pre-answering a skipped question is not an error", func(t *testing.T) {
+		vars, err := resolveVars(m, Options{Yes: true,
+			Sets: map[string]string{"GEN": "no", "PASS": "unused"}})
+		if err != nil {
+			t.Fatalf("--set for a skipped question should be accepted: %v", err)
+		}
+		if vars["PASS"] != "unused" {
+			t.Errorf("PASS = %q", vars["PASS"])
+		}
+	})
+}
+
+func TestResolveVarsNestedConditions(t *testing.T) {
+	m := &image.Manifest{Variables: []image.Variable{
+		targetVar(),
+		{Name: "OUTER", Prompt: "?", Default: "yes", HasDefault: true},
+		{Name: "INNER", Prompt: "?", Default: "yes", HasDefault: true,
+			Conditions: [][]string{{"${OUTER}"}}},
+		{Name: "DEEP", Prompt: "?", Default: "deep", HasDefault: true,
+			Conditions: [][]string{{"${OUTER}"}, {"${INNER}"}}},
+	}}
+
+	cases := []struct {
+		outer, inner string
+		wantDeep     string
+	}{
+		{"yes", "yes", "deep"},
+		{"yes", "no", "deep"}, // skipped, falls back to its default
+		{"no", "yes", "deep"},
+	}
+	for _, tc := range cases {
+		vars, err := resolveVars(m, Options{Yes: true,
+			Sets: map[string]string{"OUTER": tc.outer, "INNER": tc.inner}})
+		if err != nil {
+			t.Fatalf("OUTER=%s INNER=%s: %v", tc.outer, tc.inner, err)
+		}
+		if vars["DEEP"] != tc.wantDeep {
+			t.Errorf("OUTER=%s INNER=%s → DEEP=%q, want %q", tc.outer, tc.inner, vars["DEEP"], tc.wantDeep)
+		}
+	}
+}
+
 func TestDestPath(t *testing.T) {
 	target := filepath.FromSlash("/inst/root")
 	if got := destPath(target, "sub/file"); got != filepath.FromSlash("/inst/root/sub/file") {

@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/SelfMadeRobot/dothing/internal/cond"
 )
 
 // ParseError is a Dofile syntax or validation error tied to a line.
@@ -51,8 +53,50 @@ func Parse(r io.Reader, name string) (*Dofile, error) {
 type parser struct {
 	file string
 	df   *Dofile
-	// stageLine is the line of the currently open STAGE block, or 0.
-	stageLine int
+	// blocks is the stack of open STAGE/IF blocks, innermost last.
+	blocks []block
+}
+
+// block is an open STAGE or IF awaiting its ENDSTAGE / ENDIF.
+type block struct {
+	kind string // "STAGE" or "IF"
+	line int
+	cond []string // condition args, for IF blocks
+}
+
+// enclosingConditions returns the conditions of every open IF block,
+// outermost first, so a declaration can record what it depends on.
+func (p *parser) enclosingConditions() [][]string {
+	var conds [][]string
+	for _, b := range p.blocks {
+		if b.kind == "IF" {
+			conds = append(conds, append([]string(nil), b.cond...))
+		}
+	}
+	return conds
+}
+
+// openBlock reports the innermost open block of the given kind, or nil.
+func (p *parser) openBlock(kind string) *block {
+	for i := len(p.blocks) - 1; i >= 0; i-- {
+		if p.blocks[i].kind == kind {
+			return &p.blocks[i]
+		}
+	}
+	return nil
+}
+
+// closeBlock pops the innermost block, requiring it to be of the given kind.
+func (p *parser) closeBlock(line int, kind, directive string) error {
+	if len(p.blocks) == 0 {
+		return p.errf(line, "%s without a matching %s", directive, kind)
+	}
+	top := p.blocks[len(p.blocks)-1]
+	if top.kind != kind {
+		return p.errf(line, "%s closes the %s opened at line %d, but that block is still open", directive, top.kind, top.line)
+	}
+	p.blocks = p.blocks[:len(p.blocks)-1]
+	return nil
 }
 
 func (p *parser) errf(line int, format string, args ...any) error {
@@ -93,8 +137,9 @@ func (p *parser) run(r io.Reader) error {
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("reading Dofile: %w", err)
 	}
-	if p.stageLine != 0 {
-		return p.errf(p.stageLine, "STAGE block is never closed; add an ENDSTAGE line")
+	if len(p.blocks) > 0 {
+		b := p.blocks[len(p.blocks)-1]
+		return p.errf(b.line, "%s block is never closed; add an END%s line", b.kind, b.kind)
 	}
 	return nil
 }
@@ -119,7 +164,7 @@ func (p *parser) directive(line int, raw string) error {
 
 	switch name {
 	case "NAME", "VERSION", "DESCRIPTION", "ADD", "ASK", "TARGET", "COPY", "MKDIR", "TEMPLATE", "MESSAGE",
-		"STAGE", "ENDSTAGE", "SAVE":
+		"STAGE", "ENDSTAGE", "SAVE", "IF", "ENDIF":
 		args, err := tokenize(rest)
 		if err != nil {
 			return p.errf(line, "%s: %v", name, err)
@@ -193,28 +238,44 @@ func (p *parser) typed(line int, name, platform string, args []string) error {
 		if err := need(0, 1, "at most one argument: STAGE [name]"); err != nil {
 			return err
 		}
-		if p.stageLine != 0 {
-			return p.errf(line, "STAGE blocks cannot be nested; the block opened at line %d is still open", p.stageLine)
+		if open := p.openBlock("STAGE"); open != nil {
+			return p.errf(line, "STAGE blocks cannot be nested; the block opened at line %d is still open", open.line)
 		}
-		p.stageLine = line
+		p.blocks = append(p.blocks, block{kind: "STAGE", line: line})
 		p.df.Steps = append(p.df.Steps, InstallStep{Type: StepStage, Args: args, Line: line})
 	case "ENDSTAGE":
 		if err := need(0, 0, "no arguments"); err != nil {
 			return err
 		}
-		if p.stageLine == 0 {
-			return p.errf(line, "ENDSTAGE without a matching STAGE")
+		if err := p.closeBlock(line, "STAGE", "ENDSTAGE"); err != nil {
+			return err
 		}
-		p.stageLine = 0
 		p.df.Steps = append(p.df.Steps, InstallStep{Type: StepEndStage, Line: line})
 	case "SAVE":
 		if err := need(2, -1, "at least two arguments: SAVE <stage-src>... <dst>"); err != nil {
 			return err
 		}
-		if p.stageLine == 0 {
+		if p.openBlock("STAGE") == nil {
 			return p.errf(line, "SAVE is only allowed inside a STAGE block (it copies results out of the stage)")
 		}
 		p.df.Steps = append(p.df.Steps, InstallStep{Type: StepSave, Platform: platform, Args: args, Line: line})
+	case "IF":
+		if err := need(1, -1, "a condition: "+cond.Usage); err != nil {
+			return err
+		}
+		if err := cond.Validate(args); err != nil {
+			return p.errf(line, "IF: %v", err)
+		}
+		p.blocks = append(p.blocks, block{kind: "IF", line: line, cond: args})
+		p.df.Steps = append(p.df.Steps, InstallStep{Type: StepIf, Args: args, Line: line})
+	case "ENDIF":
+		if err := need(0, 0, "no arguments"); err != nil {
+			return err
+		}
+		if err := p.closeBlock(line, "IF", "ENDIF"); err != nil {
+			return err
+		}
+		p.df.Steps = append(p.df.Steps, InstallStep{Type: StepEndIf, Line: line})
 	}
 	return nil
 }
@@ -223,7 +284,7 @@ func (p *parser) ask(line int, args []string) error {
 	if len(args) < 2 {
 		return p.errf(line, `ASK requires at least a variable name and a prompt: ASK VARNAME "Question" [default]`)
 	}
-	v := Variable{Name: args[0], Prompt: args[1], Line: line}
+	v := Variable{Name: args[0], Prompt: args[1], Conditions: p.enclosingConditions(), Line: line}
 	if !varNameRe.MatchString(v.Name) {
 		return p.errf(line, "invalid variable name %q", v.Name)
 	}
@@ -234,7 +295,8 @@ func (p *parser) ask(line int, args []string) error {
 		return p.errf(line, "%s is a built-in variable and cannot be redeclared", v.Name)
 	}
 	rest := args[2:]
-	if len(rest) > 0 && strings.EqualFold(rest[0], "CHOICE") {
+	switch {
+	case len(rest) > 0 && strings.EqualFold(rest[0], "CHOICE"):
 		if len(rest) != 2 {
 			return p.errf(line, `ASK ... CHOICE requires a choice list: ASK VARNAME "Question" CHOICE a|b|c`)
 		}
@@ -245,7 +307,16 @@ func (p *parser) ask(line int, args []string) error {
 			}
 		}
 		v.Default, v.HasDefault = v.Choices[0], true
-	} else if len(rest) > 0 {
+	case len(rest) > 0 && strings.EqualFold(rest[0], "CONFIRM"):
+		if len(rest) > 2 {
+			return p.errf(line, `ASK ... CONFIRM takes at most a default: ASK VARNAME "Question" CONFIRM [yes|no]`)
+		}
+		v.IsConfirm = true
+		v.Default, v.HasDefault = "yes", true
+		if len(rest) == 2 {
+			v.Default = cond.Normalize(rest[1])
+		}
+	case len(rest) > 0:
 		v.Default, v.HasDefault = strings.Join(rest, " "), true
 	}
 	p.df.Variables = append(p.df.Variables, v)
@@ -258,6 +329,9 @@ func (p *parser) target(line int, args []string) error {
 	}
 	if p.df.TargetVariable() != nil {
 		return p.errf(line, "duplicate TARGET directive")
+	}
+	if open := p.openBlock("IF"); open != nil {
+		return p.errf(line, "TARGET cannot be inside an IF block (opened at line %d): the install directory is always needed", open.line)
 	}
 	v := Variable{Name: "TARGET", Prompt: args[0], IsTarget: true, Line: line}
 	if len(args) > 1 {
@@ -296,10 +370,27 @@ func (p *parser) validate() error {
 		}
 		return nil
 	}
+	// Questions are answered in file order, so a condition guarding one may
+	// only depend on answers already collected.
+	answered := map[string]bool{}
+	for _, b := range Builtins {
+		answered[b] = true
+	}
 	for _, v := range p.df.Variables {
 		if err := check(v.Line, v.Default, false); err != nil {
 			return err
 		}
+		for _, c := range v.Conditions {
+			for _, a := range c {
+				for _, m := range varRefRe.FindAllStringSubmatch(a, -1) {
+					if !answered[m[1]] {
+						return p.errf(v.Line, "the IF condition around %s uses ${%s}, which is not answered yet; move the ASK for %s above the IF",
+							v.Name, m[1], m[1])
+					}
+				}
+			}
+		}
+		answered[v.Name] = true
 	}
 	inStage := false
 	for _, s := range p.df.Steps {
@@ -310,6 +401,11 @@ func (p *parser) validate() error {
 			inStage = false
 		}
 		for _, a := range s.Args {
+			// Conditions are evaluated before the install starts, when no
+			// stage directory exists yet.
+			if s.Type == StepIf && strings.Contains(a, "${STAGE}") {
+				return p.errf(s.Line, "IF conditions cannot use ${STAGE}, because they are evaluated before any stage directory is created")
+			}
 			if err := check(s.Line, a, inStage); err != nil {
 				return err
 			}

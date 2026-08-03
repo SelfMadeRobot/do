@@ -8,6 +8,8 @@ ADD templates/ templates/
 TARGET "Install directory" ${HOME}/sitegen
 ASK SITE_NAME "Site title"
 ASK PORT "Port the preview server should use" 8080
+ASK MINIFY "Minify the generated page?" CONFIRM yes
+ASK WITH_SAMPLES "Install the sample content?" CONFIRM no
 
 # Everything between STAGE and ENDSTAGE happens in a temporary directory
 # that is deleted afterwards. Only what SAVE copies out survives.
@@ -16,8 +18,28 @@ STAGE build
   TEMPLATE templates/index.html.tpl index.html.tpl
   RUN@linux sh tools/render.sh index.html.tpl out/index.html
   RUN@darwin sh tools/render.sh index.html.tpl out/index.html
+
+  # An optional step: skipped entirely when the answer is no.
+  IF ${MINIFY}
+    RUN@linux sh tools/minify.sh out/index.html
+    RUN@darwin sh tools/minify.sh out/index.html
+  ENDIF
+
   SAVE out/ www/
 ENDSTAGE
+
+# A whole optional stage. The question inside the block is only asked when
+# the answer above was yes — even though it has no default of its own.
+IF ${WITH_SAMPLES}
+  ASK SAMPLE_TITLE "Title for the sample page"
+
+  STAGE samples
+    COPY tools/ tools/
+    RUN@linux sh tools/samples.sh out/ "${SAMPLE_TITLE}"
+    RUN@darwin sh tools/samples.sh out/ "${SAMPLE_TITLE}"
+    SAVE out/ www/samples/
+  ENDSTAGE
+ENDIF
 
 TEMPLATE templates/site.conf.tpl site.conf
 MESSAGE "Site built into ${TARGET}/www — serve it on port ${PORT}"

@@ -226,6 +226,141 @@ func TestStageErrors(t *testing.T) {
 	}
 }
 
+func TestParseConditionals(t *testing.T) {
+	df := mustParse(t, `NAME x
+ASK WANT "Install extras?" CONFIRM
+ASK MODE "Mode" CHOICE dev|prod
+IF ${WANT}
+  STAGE build
+    IF ${MODE} == prod
+      RUN ./build --release
+    ENDIF
+    SAVE out/ www/
+  ENDSTAGE
+ENDIF
+`)
+	want := []StepType{
+		StepIf, StepStage, StepIf, StepRun, StepEndIf, StepSave, StepEndStage, StepEndIf,
+	}
+	if len(df.Steps) != len(want) {
+		t.Fatalf("steps = %+v", df.Steps)
+	}
+	for i, w := range want {
+		if df.Steps[i].Type != w {
+			t.Errorf("step %d = %s, want %s", i, df.Steps[i].Type, w)
+		}
+	}
+	if got := df.Steps[2].Args; len(got) != 3 || got[1] != "==" {
+		t.Errorf("nested condition args = %v", got)
+	}
+}
+
+func TestParseConfirmVariable(t *testing.T) {
+	df := mustParse(t, `NAME x
+ASK A "Default yes?" CONFIRM
+ASK B "Explicit no?" CONFIRM no
+ASK C "Explicit yes?" CONFIRM true
+`)
+	cases := []struct {
+		name string
+		def  string
+	}{{"A", "yes"}, {"B", "no"}, {"C", "yes"}}
+	for i, tc := range cases {
+		v := df.Variables[i]
+		if v.Name != tc.name || !v.IsConfirm || !v.HasDefault || v.Default != tc.def {
+			t.Errorf("variable %d = %+v, want %s default %q", i, v, tc.name, tc.def)
+		}
+	}
+}
+
+func TestAskInsideIfRecordsCondition(t *testing.T) {
+	df := mustParse(t, `NAME x
+ASK GEN "Generate?" CONFIRM yes
+ASK MODE "Mode" CHOICE dev|prod
+IF ${GEN}
+  ASK PASS "Password"
+  IF ${MODE} == prod
+    ASK STRENGTH "Key strength" 4096
+  ENDIF
+ENDIF
+ASK ALWAYS "Always asked"
+`)
+	byName := map[string]Variable{}
+	for _, v := range df.Variables {
+		byName[v.Name] = v
+	}
+	if got := byName["GEN"].Conditions; len(got) != 0 {
+		t.Errorf("GEN conditions = %v, want none", got)
+	}
+	if got := byName["ALWAYS"].Conditions; len(got) != 0 {
+		t.Errorf("ALWAYS conditions = %v, want none", got)
+	}
+	pass := byName["PASS"].Conditions
+	if len(pass) != 1 || len(pass[0]) != 1 || pass[0][0] != "${GEN}" {
+		t.Errorf("PASS conditions = %v", pass)
+	}
+	strength := byName["STRENGTH"].Conditions
+	if len(strength) != 2 || strength[0][0] != "${GEN}" || strength[1][0] != "${MODE}" {
+		t.Errorf("STRENGTH conditions = %v, want both enclosing conditions", strength)
+	}
+}
+
+func TestConditionalDeclarationErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		wantLine string
+		wantMsg  string
+	}{
+		{"forward reference", "NAME x\nIF ${LATER}\nASK A \"q\"\nENDIF\nASK LATER \"q\" CONFIRM\n",
+			":3:", "not answered yet"},
+		{"target inside if", "NAME x\nIF ${OS} == linux\nTARGET \"where\" /tmp/x\nENDIF\n",
+			":3:", "TARGET cannot be inside an IF block"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parse(t, tc.src)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantLine) || !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("error %q, want line %q and message %q", err, tc.wantLine, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestConditionalErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		wantLine string
+		wantMsg  string
+	}{
+		{"unclosed if", "NAME x\nIF ${OS}\nMESSAGE \"hi\"\n", ":2:", "never closed"},
+		{"endif alone", "NAME x\nENDIF\n", ":2:", "ENDIF without a matching IF"},
+		{"crossed blocks", "NAME x\nIF ${OS}\nSTAGE\nENDIF\nENDSTAGE\n", ":4:", "still open"},
+		{"crossed blocks reversed", "NAME x\nSTAGE\nIF ${OS}\nENDSTAGE\nENDIF\n", ":4:", "still open"},
+		{"malformed condition", "NAME x\nIF ${OS} =? linux\nENDIF\n", ":2:", "malformed condition"},
+		{"empty condition", "NAME x\nIF\nENDIF\n", ":2:", "IF requires"},
+		{"stage in condition", "NAME x\nSTAGE\nIF ${STAGE}\nENDIF\nENDSTAGE\n", ":3:", "cannot use ${STAGE}"},
+		{"undeclared in condition", "NAME x\nIF ${NOPE}\nENDIF\n", ":2:", "undeclared variable"},
+		{"confirm arity", "NAME x\nASK A \"q\" CONFIRM yes no\n", ":2:", "CONFIRM takes at most"},
+		{"endif args", "NAME x\nIF ${OS}\nENDIF now\n", ":3:", "ENDIF requires"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parse(t, tc.src)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantLine) || !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("error %q, want line %q and message %q", err, tc.wantLine, tc.wantMsg)
+			}
+		})
+	}
+}
+
 func TestBuiltinsNeedNoDeclaration(t *testing.T) {
 	if _, err := parse(t, "NAME x\nMESSAGE \"${TARGET} ${OS} ${HOME}\"\n"); err != nil {
 		t.Fatalf("builtins rejected: %v", err)

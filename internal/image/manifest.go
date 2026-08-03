@@ -9,10 +9,12 @@ import (
 )
 
 // FormatVersion is the newest manifest format this binary understands.
-// Version 2 added STAGE/ENDSTAGE/SAVE steps; an image is only stamped with
-// the lowest version its steps require, so simple images stay readable by
-// older binaries.
-const FormatVersion = 2
+// Version 2 added STAGE/ENDSTAGE/SAVE steps; version 3 added IF/ENDIF steps
+// and CONFIRM variables; version 4 added questions that are only asked when
+// their enclosing IF condition holds. An image is only stamped with the lowest
+// version its contents require, so simple images stay readable by older
+// binaries.
+const FormatVersion = 4
 
 // BaseFormatVersion is the format used by images that need no newer feature.
 const BaseFormatVersion = 1
@@ -44,6 +46,10 @@ type Variable struct {
 	HasDefault bool     `json:"hasDefault,omitempty"`
 	Choices    []string `json:"choices,omitempty"`
 	Target     bool     `json:"target,omitempty"`
+	Confirm    bool     `json:"confirm,omitempty"`
+	// Conditions are the enclosing IF conditions, outermost first. The
+	// question is only asked when all of them hold.
+	Conditions [][]string `json:"conditions,omitempty"`
 }
 
 // Step is one install-phase action. Args carry the raw (unsubstituted)
